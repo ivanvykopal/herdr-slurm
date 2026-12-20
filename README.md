@@ -169,7 +169,8 @@ description = "Scheduler jobs sidebar"
 | `herdr-slurm snapshot` | Poll every machine once in parallel, print one JSON document |
 | `herdr-slurm job <machine> <id> [--lines N] [--gpu]` | One job as JSON: state, allocation, log paths and tails (N lines, default 50, max 500), step usage; `--gpu` adds live GPU use |
 | `herdr-slurm action <machine> <id> <cancel\|requeue\|hold\|release>` | Run `scancel`/`scontrol` (Slurm) or `qdel`/`qrerun`/`qhold`/`qrls` (PBS) and print `{error, ok, output}` |
-| `herdr-slurm final <machine> <id>...` | Final state and exit code of up to 50 ended jobs; unresolved ids give `UNKNOWN` |
+| `herdr-slurm final <machine> <id>...` | Final state and exit code of up to 50 ended jobs; unresolved ids give `UNKNOWN`. Slurm also gives `stdout`, `stderr`, `workdir`, `command` (while `scontrol` still knows the job) and `submit_line` (`sacct` SubmitLine, Slurm 21.08+) |
+| `herdr-slurm resubmit <machine> <workdir> <sbatch line>` | Slurm only: `cd <workdir> && sbatch --parsable ...` with the given `sbatch ...` line; prints `{error, ok, job_id, output}` |
 | `herdr-slurm cluster` | Per machine: free/total GPUs per partition, pending start estimates, storage use and quota |
 | `herdr-slurm projects` | Per Slurm machine: active projects (accounts) with CPU/GPU hours used and awarded, 30-day use, your own 30-day GPU hours, project storage quota, and your user storage quotas |
 | `herdr-slurm start` / `stop` | Start / stop the background sidebar-token daemon |

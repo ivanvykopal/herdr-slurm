@@ -243,10 +243,63 @@ export function mustAdopt(leading, lease, me) {
 // `fin` is the job's entry from `herdr-slurm final`, or null when it could not be resolved.
 export function jobNotice(entry, fin) {
   const state = fin?.state || "UNKNOWN";
-  return {
+  const n = {
     title: `${entry.machine}: job ${entry.id} ${state}`,
     body: `${entry.name} · exit ${fin?.exit_code ?? "?"}`,
     level: notifyLevel(state),
+  };
+  // Log paths are known while Slurm still keeps the job: clicking the toast opens them.
+  if (fin?.stdout || fin?.stderr) {
+    n.body += " · click for the log";
+    n.action = { name: `slurm.log:${entry.machine}/${entry.id}` };
+  }
+  return n;
+}
+
+// What the mod keeps about an ended job for its log toast and for resubmitting.
+// `target` is the ssh target of its machine.
+export function endedRecord(entry, fin, target, at) {
+  return {
+    key: `${entry.machine}/${entry.id}`, machine: entry.machine, id: String(entry.id), name: entry.name,
+    state: fin?.state || "UNKNOWN", target, at,
+    stdout: fin?.stdout ?? null, stderr: fin?.stderr ?? null, workdir: fin?.workdir ?? null, command: fin?.command ?? null,
+    submit: fin?.submit_line ?? null,
+  };
+}
+
+// Newest first, one per key, at most `max`.
+export function rememberEnded(list, records, max = 50) {
+  const keys = new Set(records.map((r) => r.key));
+  return [...records, ...(list || []).filter((r) => !keys.has(r.key))].slice(0, max);
+}
+
+const shQuote = (s) => `'${String(s).replaceAll("'", "'\\''")}'`;
+
+// The sbatch line that submits a job again: the one Slurm recorded (SubmitLine, with its
+// options and arguments), else its batch script alone. Null when neither is an sbatch job.
+export function submitLine(rec) {
+  if (/^sbatch\s+\S/.test(rec.submit ?? "")) return rec.submit.trim();
+  return rec.command ? `sbatch ${shQuote(rec.command)}` : null;
+}
+
+// The newest ended job that can be submitted again (its folder and an sbatch line are known).
+export function lastResubmittable(list) {
+  return (list || []).find((r) => r.workdir && submitLine(r)) ?? null;
+}
+
+// A terminal tab showing the job's logs at their end (stdout, then stderr when it is another file).
+export function logArgv(rec) {
+  const files = [...new Set([rec.stdout, rec.stderr].filter(Boolean))];
+  return ["ssh", "-t", rec.target, `less -R +G ${files.map(shQuote).join(" ")}`];
+}
+
+export function resubmitAsk(rec) {
+  const exact = /^sbatch\s+\S/.test(rec.submit ?? "");
+  return {
+    title: `Resubmit ${rec.name || `job ${rec.id}`}?`,
+    detail: `${rec.machine}, in ${rec.workdir}: ${submitLine(rec)}\nJob ${rec.id} ended ${rec.state}. The script runs as it is now`
+      + (exact ? "." : "; Slurm kept no submit line, so options given to the original sbatch are not reused."),
+    command: { name: `slurm.resubmit:${rec.key}` },
   };
 }
 

@@ -1369,6 +1369,7 @@ fn main() {
         Some("job") => jobcmd::cmd_job(),
         Some("action") => jobcmd::cmd_action(),
         Some("final") => jobcmd::cmd_final(),
+        Some("resubmit") => jobcmd::cmd_resubmit(),
         Some("cluster") => cluster::cmd_cluster(),
         Some("projects") => projects::cmd_projects(),
         Some("start") => cmd_start(),
@@ -1497,7 +1498,8 @@ user = "sam"
         assert_eq!(
             jobcmd::build_final_script(&m, &["123".to_string()]),
             "echo '@@herdr:sc:123@@'\nscontrol show job -o 123 2>/dev/null\n\
-             echo '@@herdr:sacct@@'\nsacct -n -X -P -j 123 -o JobID,State,ExitCode 2>/dev/null\n"
+             echo '@@herdr:sacct@@'\nsacct -n -X -P -j 123 -o JobID,State,ExitCode 2>/dev/null\n\
+             echo '@@herdr:submit@@'\nsacct -n -X -P -j 123 -o JobID,SubmitLine 2>/dev/null\n"
         );
     }
 

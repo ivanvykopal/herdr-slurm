@@ -390,6 +390,7 @@ pub(crate) fn action_command(m: &Machine, id: &str, verb: &str) -> Option<String
 
 const ACTION_USAGE: &str = "usage: herdr-slurm action <machine> <id> <cancel|requeue|hold|release>";
 const FINAL_USAGE: &str = "usage: herdr-slurm final <machine> <id>... (at most 50 ids)";
+const RESUBMIT_USAGE: &str = "usage: herdr-slurm resubmit <machine> <workdir> <sbatch command line>";
 
 /// Print `error` and exit 2 (argument error).
 fn arg_error(error: &str) -> ! {
@@ -432,11 +433,25 @@ pub fn cmd_action() {
     print_json(v);
 }
 
-#[derive(Debug, PartialEq)]
+/// An ended job. The paths come from `scontrol show job` (Slurm, while the
+/// controller still knows the job), so a sacct or PBS answer leaves them `None`.
+/// `submit_line` is the command that submitted it (`sacct` SubmitLine, Slurm
+/// 21.08+), else `None`.
+#[derive(Debug, Default, PartialEq)]
 struct FinalJob {
     id: String,
     state: String,
     exit_code: Option<String>,
+    stdout: Option<String>,
+    stderr: Option<String>,
+    workdir: Option<String>,
+    command: Option<String>,
+    submit_line: Option<String>,
+}
+
+/// A path field of `scontrol show job -o`; Slurm writes `(null)` for none.
+fn kv_path(kv: &HashMap<String, String>, key: &str) -> Option<String> {
+    kv.get(key).filter(|v| !v.is_empty() && v.as_str() != "(null)").cloned()
 }
 
 /// First whitespace token, uppercased (`CANCELLED by 42` -> `CANCELLED`).
@@ -448,33 +463,47 @@ fn normalize_final_state(s: &str) -> String {
 
 /// Slurm: `scontrol` maps id -> its `scontrol show job -o` line; `sacct` is
 /// `JobID|State|ExitCode` lines. scontrol wins, then sacct, else `UNKNOWN`.
-fn parse_final(scontrol: &HashMap<String, String>, sacct: &str, ids: &[String]) -> Vec<FinalJob> {
+/// `submit` is `JobID|SubmitLine` lines.
+fn parse_final(scontrol: &HashMap<String, String>, sacct: &str, submit: &str, ids: &[String]) -> Vec<FinalJob> {
+    let lines: HashMap<&str, &str> = submit
+        .lines()
+        .filter_map(|l| l.trim_end_matches('\r').split_once('|'))
+        .filter(|(_, line)| !line.trim().is_empty())
+        .collect();
     ids.iter()
-        .map(|id| {
-            let kv = scontrol.get(id).map(|l| parse_scontrol_kv(l));
-            if let Some(state) = kv.as_ref().and_then(|kv| kv.get("JobState")) {
-                return FinalJob {
-                    id: id.clone(),
-                    state: normalize_final_state(state),
-                    exit_code: kv.as_ref().and_then(|kv| kv.get("ExitCode")).cloned(),
-                };
-            }
-            sacct
-                .lines()
-                .map(|l| l.trim_end_matches('\r').split('|').collect::<Vec<_>>())
-                .find(|f| f.len() >= 3 && f[0] == id)
-                .map(|f| FinalJob {
-                    id: id.clone(),
-                    state: normalize_final_state(f[1]),
-                    exit_code: Some(f[2].to_string()).filter(|e| !e.is_empty()),
-                })
-                .unwrap_or_else(|| FinalJob {
-                    id: id.clone(),
-                    state: "UNKNOWN".into(),
-                    exit_code: None,
-                })
+        .map(|id| FinalJob {
+            submit_line: lines.get(id.as_str()).map(|l| l.trim().to_string()),
+            ..final_state(scontrol, sacct, id)
         })
         .collect()
+}
+
+fn final_state(scontrol: &HashMap<String, String>, sacct: &str, id: &str) -> FinalJob {
+    if let Some(kv) = scontrol.get(id).map(|l| parse_scontrol_kv(l)) {
+        if let Some(state) = kv.get("JobState") {
+            return FinalJob {
+                id: id.to_string(),
+                state: normalize_final_state(state),
+                exit_code: kv.get("ExitCode").cloned(),
+                stdout: kv_path(&kv, "StdOut"),
+                stderr: kv_path(&kv, "StdErr"),
+                workdir: kv_path(&kv, "WorkDir"),
+                command: kv_path(&kv, "Command"),
+                submit_line: None,
+            };
+        }
+    }
+    sacct
+        .lines()
+        .map(|l| l.trim_end_matches('\r').split('|').collect::<Vec<_>>())
+        .find(|f| f.len() >= 3 && f[0] == id)
+        .map(|f| FinalJob {
+            id: id.to_string(),
+            state: normalize_final_state(f[1]),
+            exit_code: Some(f[2].to_string()).filter(|e| !e.is_empty()),
+            ..FinalJob::default()
+        })
+        .unwrap_or_else(|| FinalJob { id: id.to_string(), state: "UNKNOWN".into(), ..FinalJob::default() })
 }
 
 /// PBS: `qstat -x -f` text (continuation lines already joined). `F` with
@@ -495,7 +524,7 @@ fn parse_final_pbs(text: &str, ids: &[String]) -> Vec<FinalJob> {
                 jid == id || jid.strip_prefix(id.as_str()).is_some_and(|r| r.starts_with('.'))
             });
             let Some((_, kv)) = block else {
-                return FinalJob { id: id.clone(), state: "UNKNOWN".into(), exit_code: None };
+                return FinalJob { id: id.clone(), state: "UNKNOWN".into(), ..FinalJob::default() };
             };
             let exit_code = kv.get("Exit_status").cloned();
             let state = match (kv.get("job_state").map(String::as_str), exit_code.as_deref()) {
@@ -504,7 +533,7 @@ fn parse_final_pbs(text: &str, ids: &[String]) -> Vec<FinalJob> {
                 (Some(s), _) => normalize_pbs_state(s),
                 (None, _) => "UNKNOWN".to_string(),
             };
-            FinalJob { id: id.clone(), state, exit_code }
+            FinalJob { id: id.clone(), state, exit_code, ..FinalJob::default() }
         })
         .collect()
 }
@@ -525,6 +554,12 @@ fn final_script_body(m: &Machine, ids: &[String]) -> String {
                 .collect();
             s.push_str(&format!(
                 "echo '@@herdr:sacct@@'\n{} -n -X -P -j {} -o JobID,State,ExitCode 2>/dev/null\n",
+                tool(m, "sacct"),
+                ids.join(",")
+            ));
+            // A separate call: older sacct rejects the SubmitLine field.
+            s.push_str(&format!(
+                "echo '@@herdr:submit@@'\n{} -n -X -P -j {} -o JobID,SubmitLine 2>/dev/null\n",
                 tool(m, "sacct"),
                 ids.join(",")
             ));
@@ -571,7 +606,8 @@ pub fn cmd_final() {
                 })
                 .collect();
             let sacct = secs.get("sacct");
-            (sacct.is_some(), parse_final(&sc, sacct.map_or("", String::as_str), ids))
+            let submit = secs.get("submit").map_or("", String::as_str);
+            (sacct.is_some(), parse_final(&sc, sacct.map_or("", String::as_str), submit, ids))
         }
         Scheduler::Pbs => (
             secs.contains_key("end"),
@@ -584,9 +620,82 @@ pub fn cmd_final() {
     }
     let jobs: Vec<Value> = jobs
         .into_iter()
-        .map(|j| json!({ "id": j.id, "state": j.state, "exit_code": j.exit_code }))
+        .map(|j| {
+            json!({
+                "id": j.id, "state": j.state, "exit_code": j.exit_code,
+                "stdout": j.stdout, "stderr": j.stderr, "workdir": j.workdir, "command": j.command,
+                "submit_line": j.submit_line,
+            })
+        })
         .collect();
     print_json(json!({ "error": null, "jobs": jobs }));
+}
+
+/// Single-quote `s` for a POSIX shell.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// `cd <workdir> && sbatch --parsable <rest of line>` on a Slurm machine.
+/// `line` is an sbatch command line as the person typed it (`final`'s
+/// submit_line, or `sbatch '<script>'`), run again by the login shell.
+/// `None` for PBS, a relative workdir, a line that isn't `sbatch ...`, or
+/// control characters.
+pub(crate) fn resubmit_command(m: &Machine, workdir: &str, line: &str) -> Option<String> {
+    if !matches!(m.scheduler, Scheduler::Slurm) {
+        return None;
+    }
+    if !workdir.starts_with('/') || workdir.chars().chain(line.chars()).any(char::is_control) {
+        return None;
+    }
+    let rest = line.trim().strip_prefix("sbatch ")?.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}cd {} && {} --parsable {rest}",
+        prelude(m),
+        sh_quote(workdir),
+        tool(m, "sbatch")
+    ))
+}
+
+/// The job id in `sbatch --parsable` output (`123` or `123;cluster`).
+fn parsable_job_id(stdout: &str) -> Option<String> {
+    let line = stdout.lines().map(str::trim).rev().find(|l| !l.is_empty())?;
+    let id = line.split(';').next()?.trim();
+    id.chars().all(|c| c.is_ascii_digit()).then(|| id.to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn cmd_resubmit() {
+    let argv: Vec<String> = std::env::args().skip(2).collect();
+    let [machine, workdir, line] = argv.as_slice() else {
+        arg_error(RESUBMIT_USAGE);
+    };
+    let fail = |e: String| json!({ "error": e, "ok": false, "job_id": null, "output": "" });
+    let m = match resolve_machine(machine) {
+        Ok(m) => m,
+        Err(e) => return print_json(fail(e)),
+    };
+    let Some(cmd) = resubmit_command(&m, workdir, line) else {
+        arg_error("resubmit needs a Slurm machine, an absolute workdir and an 'sbatch ...' line");
+    };
+    let v = match run_remote(&m, &cmd, Duration::from_secs(30)) {
+        Ok(out) if out.ok => json!({
+            "error": null,
+            "ok": true,
+            "job_id": parsable_job_id(&out.stdout),
+            "output": out.stdout.trim(),
+        }),
+        Ok(out) => json!({
+            "error": last_line(&out.stderr).unwrap_or_else(|| "sbatch failed".into()),
+            "ok": false,
+            "job_id": null,
+            "output": out.stdout.trim(),
+        }),
+        Err(e) => fail(e),
+    };
+    print_json(v);
 }
 
 #[cfg(test)]
@@ -784,23 +893,55 @@ mod tests {
     fn final_prefers_scontrol_state() {
         let sc = HashMap::from([(
             "7".to_string(),
-            "JobId=7 JobState=OUT_OF_MEMORY ExitCode=0:125".to_string(),
+            "JobId=7 JobState=OUT_OF_MEMORY ExitCode=0:125 Command=/h/u/run.sh WorkDir=/h/u/exp StdErr=/h/u/o.err StdIn=/dev/null StdOut=/h/u/o.out".to_string(),
         )]);
-        let j = parse_final(&sc, "7|FAILED|1:0\n", &args(&["7"]));
+        let j = parse_final(&sc, "7|FAILED|1:0\n", "7|sbatch -J a run.sh x\n", &args(&["7"]));
         assert_eq!(
             j,
-            vec![FinalJob { id: "7".into(), state: "OUT_OF_MEMORY".into(), exit_code: Some("0:125".into()) }]
+            vec![FinalJob {
+                id: "7".into(),
+                state: "OUT_OF_MEMORY".into(),
+                exit_code: Some("0:125".into()),
+                stdout: Some("/h/u/o.out".into()),
+                stderr: Some("/h/u/o.err".into()),
+                workdir: Some("/h/u/exp".into()),
+                command: Some("/h/u/run.sh".into()),
+                submit_line: Some("sbatch -J a run.sh x".into()),
+            }]
         );
+        // `sbatch --wrap` and interactive jobs have no script.
+        let sc = HashMap::from([("8".to_string(), "JobId=8 JobState=COMPLETED ExitCode=0:0 Command=(null) WorkDir=/h".to_string())]);
+        let j = parse_final(&sc, "", "", &args(&["8"]));
+        assert_eq!(j[0].command, None);
+        assert_eq!(j[0].submit_line, None);
+        assert_eq!(j[0].workdir.as_deref(), Some("/h"));
+    }
+
+    #[test]
+    fn resubmit_quotes_paths_and_needs_slurm_absolute_paths() {
+        let m = machine("slurm", "/opt/slurm/bin/squeue");
+        assert_eq!(
+            resubmit_command(&m, "/h/u/it's", "sbatch --job-name=x slurm/run.slurm ckpt/a").as_deref(),
+            Some("cd '/h/u/it'\\''s' && /opt/slurm/bin/sbatch --parsable --job-name=x slurm/run.slurm ckpt/a")
+        );
+        assert_eq!(resubmit_command(&m, "rel", "sbatch run.sh"), None);
+        assert_eq!(resubmit_command(&m, "/h", "sbatch run.sh\nrm -rf /"), None);
+        assert_eq!(resubmit_command(&m, "/h", "srun run.sh"), None);
+        assert_eq!(resubmit_command(&m, "/h", "sbatch "), None);
+        assert_eq!(resubmit_command(&machine("pbs", "qstat"), "/h", "sbatch run.sh"), None);
+        assert_eq!(parsable_job_id("Submitted\n214300;perun\n").as_deref(), Some("214300"));
+        assert_eq!(parsable_job_id("214301\n").as_deref(), Some("214301"));
+        assert_eq!(parsable_job_id("sbatch: error\n"), None);
     }
 
     #[test]
     fn final_falls_back_to_sacct_then_unknown() {
-        let j = parse_final(&HashMap::new(), "8|CANCELLED by 42|0:15\n", &args(&["8", "9"]));
+        let j = parse_final(&HashMap::new(), "8|CANCELLED by 42|0:15\n", "", &args(&["8", "9"]));
         assert_eq!(
             j,
             vec![
-                FinalJob { id: "8".into(), state: "CANCELLED".into(), exit_code: Some("0:15".into()) },
-                FinalJob { id: "9".into(), state: "UNKNOWN".into(), exit_code: None },
+                FinalJob { id: "8".into(), state: "CANCELLED".into(), exit_code: Some("0:15".into()), ..FinalJob::default() },
+                FinalJob { id: "9".into(), state: "UNKNOWN".into(), ..FinalJob::default() },
             ]
         );
         assert_eq!(normalize_final_state("cancelled by 42"), "CANCELLED");

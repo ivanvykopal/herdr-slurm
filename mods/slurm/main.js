@@ -1,8 +1,8 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { exec, theme, props, shared, setShared, notify, playSound, checking, run, settings } from "herdr";
+import { exec, theme, props, shared, setShared, notify, playSound, checking, run, settings, nextCommand, openOverlay } from "herdr";
 import { endedJobs, storageAlerts, shouldLead, mustAdopt, jobNotice, storageNotice, adoptState, pendingStart, agentPrompt, endedSummary,
-  projectAlerts, projectNotice, mergeProjects } from "./logic.js";
+  projectAlerts, projectNotice, mergeProjects, endedRecord, rememberEnded, lastResubmittable, logArgv, resubmitAsk, submitLine } from "./logic.js";
 import { detailBlock } from "./detail.js";
 import { clusterStrip } from "./strip.js";
 import { projectsBlock } from "./projects.js";
@@ -19,6 +19,10 @@ const DETAIL_MS = 20000;
 const LEASE = "slurm.leader";
 const STATE = "slurm.state";
 const REFRESH = "slurm.refresh";
+// Ended jobs with their log paths and batch script (logic.js endedRecord), newest first.
+const ENDED = "slurm.ended";
+// The last command one copy handled: every shown copy receives `slurm.<command>`, one acts.
+const HANDLED = "slurm.handled";
 
 // Same classes as the herdr-slurm TUI: green running, yellow pending, red bad ends.
 function stateColor(state, t) {
@@ -66,9 +70,49 @@ export default class Slurm extends View {
     this.projects = null;
     this.projArmed = {};
     if (checking()) return;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        const last = shared(HANDLED);
+        if (last?.cmd === c && Date.now() - last.at < 2000) continue;
+        setShared(HANDLED, { cmd: c, at: Date.now() });
+        await this.command(c, cx);
+      }
+    });
     this.tick(cx);
     cx.timer.every(TICK_MS, (cx) => this.tick(cx));
     if (!this.watch) cx.timer.every(TICK_MS, (cx) => this.detailTick(cx));
+  }
+
+  // `log:<machine>/<id>` (a job-ended toast), `resubmit-last` (palette), `resubmit:<machine>/<id>` (its confirm).
+  async command(c, cx) {
+    const list = shared(ENDED) ?? [];
+    if (c.startsWith("log:")) {
+      const rec = list.find((r) => r.key === c.slice(4));
+      if (!rec) return notify({ title: "That job's log is no longer known", level: "warning" });
+      run("tab.new", { name: `log ${rec.id}@${rec.machine}`, argv: logArgv(rec) });
+    } else if (c === "resubmit-last") {
+      const rec = lastResubmittable(list);
+      if (!rec) return notify({ title: "No ended batch job to resubmit yet", body: "Jobs that end while Herdr runs are remembered.", level: "info" });
+      openOverlay({ mod: "confirm", kind: "dialog", width: 480, props: resubmitAsk(rec) });
+    } else if (c.startsWith("resubmit:")) {
+      const rec = list.find((r) => r.key === c.slice(9));
+      const line = rec && submitLine(rec);
+      if (!line || !rec.workdir) return;
+      let r = null;
+      try {
+        r = JSON.parse((await exec(this.bin, ["resubmit", rec.machine, rec.workdir, line], { timeout: 60000 })).stdout);
+      } catch (e) {
+        r = { ok: false, error: String(e?.message ?? e) };
+      }
+      if (r.ok) {
+        notify({ title: `${rec.machine}: submitted ${r.job_id ?? ""}`.trim(), body: `${rec.name} again (was ${rec.id})`, level: "success" });
+        setShared(REFRESH, Date.now());
+        if (this.leading) this.tick(cx);
+      } else {
+        notify({ title: `${rec.machine}: resubmitting ${rec.id} failed`, body: r.error || r.output || "sbatch failed", level: "error" });
+      }
+    }
   }
 
   // Release the lease so another copy takes over at once instead of after it goes stale.
@@ -221,6 +265,10 @@ export default class Slurm extends View {
           // Unresolved jobs fall through as UNKNOWN.
         }
       }
+      const m = this.snapshot?.machines?.find((x) => x.name === machine);
+      const target = m?.ssh_target || m?.host || machine;
+      const at = Date.now();
+      setShared(ENDED, rememberEnded(shared(ENDED) ?? [], entries.map((e) => endedRecord(e, finals[String(e.id)] ?? null, target, at))));
       const items = entries.map((e) => {
         const fin = finals[String(e.id)] ?? null;
         return { notice: jobNotice(e, fin), state: fin?.state || "UNKNOWN" };
