@@ -6,6 +6,7 @@ import {
   jobButtons, confirmText, factsLine, gpuChip, partitionLabel, partitionColorKey, storageLabel,
   pendingStart, logTabs, logLines, agentPrompt, endedSummary,
   projectBars, mineLine, mergedStorageLabel, rawFallbacks, mergeProjects,
+  endedRecord, rememberEnded, lastResubmittable, logArgv, resubmitAsk, submitLine,
 } from "./logic.js";
 
 const job = (id, state, name = "j" + id) => ({ id, name, state });
@@ -186,6 +187,47 @@ test("jobNotice uses final state and exit code", () => {
 test("jobNotice without final is UNKNOWN warning", () => {
   const n = jobNotice({ machine: "a", id: "3", name: "x" }, null);
   assert.deepEqual(n, { title: "a: job 3 UNKNOWN", body: "x · exit ?", level: "warning" });
+});
+
+test("jobNotice with log paths links the log", () => {
+  const n = jobNotice({ machine: "perun", id: "7", name: "train" },
+    { id: "7", state: "FAILED", exit_code: "1:0", stdout: "/h/o.out", stderr: "/h/o.out" });
+  assert.equal(n.body, "train · exit 1:0 · click for the log");
+  assert.deepEqual(n.action, { name: "slurm.log:perun/7" });
+});
+
+test("ended records: newest first, deduplicated, capped; resubmit needs script and folder", () => {
+  const fin = (id, extra = {}) => ({ id, state: "FAILED", exit_code: "1:0", ...extra });
+  const a = endedRecord({ machine: "p", id: "1", name: "a" }, fin("1", { command: "/h/a.sh", workdir: "/h" }), "login", 1);
+  const b = endedRecord({ machine: "p", id: "2", name: "b" }, fin("2"), "login", 2);
+  let list = rememberEnded([], [a]);
+  list = rememberEnded(list, [b]);
+  assert.deepEqual(list.map((r) => r.key), ["p/2", "p/1"]);
+  assert.equal(lastResubmittable(list).key, "p/1");
+  assert.equal(lastResubmittable([b]), null);
+  assert.deepEqual(rememberEnded(list, [{ ...a, at: 3 }]).map((r) => r.key), ["p/1", "p/2"]);
+  assert.equal(rememberEnded(Array.from({ length: 60 }, (_, i) => ({ key: `k${i}` })), [], 50).length, 50);
+  const ask = resubmitAsk(a);
+  assert.equal(ask.command.name, "slurm.resubmit:p/1");
+  assert.match(ask.detail, /in \/h: sbatch '\/h\/a\.sh'/);
+  assert.match(ask.detail, /options given to the original sbatch are not reused/);
+});
+
+test("submitLine prefers Slurm's recorded line, else the script", () => {
+  const rec = { command: "/h/it's.sh", submit: "sbatch --job-name=x slurm/run.slurm ckpt/a" };
+  assert.equal(submitLine(rec), "sbatch --job-name=x slurm/run.slurm ckpt/a");
+  assert.equal(submitLine({ ...rec, submit: "srun python x.py" }), "sbatch '/h/it'\\''s.sh'");
+  assert.equal(submitLine({ command: null, submit: "salloc -N1" }), null);
+  const c = endedRecord({ machine: "p", id: "3", name: "c" },
+    { id: "3", state: "COMPLETED", workdir: "/h", submit_line: "sbatch -J c run.sh" }, "login", 1);
+  assert.equal(lastResubmittable([c]).key, "p/3");
+  assert.doesNotMatch(resubmitAsk(c).detail, /not reused/);
+});
+
+test("logArgv quotes paths and opens stderr only when it is another file", () => {
+  const rec = { target: "login02.example", stdout: "/h/it's.out", stderr: "/h/it's.out" };
+  assert.deepEqual(logArgv(rec), ["ssh", "-t", "login02.example", "less -R +G '/h/it'\\''s.out'"]);
+  assert.equal(logArgv({ ...rec, stderr: "/h/e.err" })[3], "less -R +G '/h/it'\\''s.out' '/h/e.err'");
 });
 
 test("jobNotice keeps exit 0", () => {

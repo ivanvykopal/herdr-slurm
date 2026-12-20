@@ -1,1 +1,7 @@
-{ "place": "none", "title": "Slurm" }
+{
+  "place": "none",
+  "title": "Slurm",
+  "palette": [
+    { "title": "Slurm: resubmit last ended job", "command": "slurm.resubmit-last", "group": "Slurm", "words": "sbatch rerun job again" }
+  ]
+}

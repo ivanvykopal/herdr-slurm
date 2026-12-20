@@ -119,7 +119,11 @@ and projects at 90 % of their hours raise notifications.
   | FAILED, OUT_OF_MEMORY, TIMEOUT, NODE_FAIL, CANCELLED, PREEMPTED, BOOT_FAIL, DEADLINE | `error` | `playSound("blocked")` |
   | UNKNOWN, anything else | `warning` | none |
 
-  Title `<machine>: job <id> <STATE>`. A machine whose snapshot has an error
+  Title `<machine>: job <id> <STATE>`. When `final` returns log paths, the
+  body ends in `click for the log` and clicking opens a tab `log <id>@<machine>`
+  running `ssh -t <target> less -R +G <stdout> [<stderr>]`. The last 50 ended
+  jobs (paths, folder, batch script, Slurm's submit line) are kept in the
+  shared `slurm.ended` for this and for resubmitting. A machine whose snapshot has an error
   keeps its jobs (unreachable is not finished). Storage raises one `warning`
   (`<machine>: <path> 92% full`) when a path reaches 90 %, and again only
   after it has dropped below 85 %. The % is the one on the bar, so a home
@@ -155,7 +159,15 @@ and projects at 90 % of their hours raise notifications.
   - `herdr-slurm action <machine> <id> <cancel|requeue|hold|release>`:
     `scancel`/`scontrol requeue|hold|release` on Slurm,
     `qdel`/`qrerun`/`qhold`/`qrls` on PBS.
-  - `herdr-slurm final <machine> <id>...`: final state and exit code.
+  - `herdr-slurm final <machine> <id>...`: final state and exit code, plus
+    log paths, folder, batch script and submit line on Slurm.
+  - `herdr-slurm resubmit <machine> <workdir> <sbatch line>`: submits again.
+    The palette entry `Slurm: resubmit last ended job` (mod command
+    `slurm.resubmit-last`) asks through the `confirm` dialog, then runs it with
+    Slurm's recorded submit line, or `sbatch '<script>'` when Slurm kept none
+    (then command-line options of the original submission are lost; the
+    dialog says so). Every shown copy gets the command; `slurm.handled`
+    makes one act.
   - `herdr-slurm cluster`: GPU partitions, pending start estimates and
     storage use per machine.
   - `herdr-slurm projects`: every machine in parallel, one ssh each, 60 s cap
